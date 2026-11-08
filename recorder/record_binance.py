@@ -43,7 +43,7 @@ FLUSH_SECONDS = 60
 OUT = Path("data/raw")
 
 buffers: dict[str, dict[str, list]] = {}
-counts = {"depth": 0, "trades": 0}
+counts = {"depth": 0, "trades": 0, "bad": 0}
 log = logging.getLogger("recorder")
 
 
@@ -124,7 +124,7 @@ async def flusher() -> None:
         await asyncio.sleep(FLUSH_SECONDS)
         n = flush_all()
         log.info(f"saved {n:,} rows | totals: {counts['depth']:,} snapshots, "
-                 f"{counts['trades']:,} trades")
+                 f"{counts['trades']:,} trades, {counts['bad']} bad")
 
 
 # ---------------------------------------------------------------- main loop
@@ -154,7 +154,11 @@ async def record(symbols: list[str], endpoint: str, minutes: float | None) -> No
                         except asyncio.TimeoutError:
                             break
                         last_msg_ms = int(time.time() * 1000)
-                        handle_message(raw, last_msg_ms)
+                        try:
+                            handle_message(raw, last_msg_ms)
+                        except Exception as e:
+                            counts["bad"] += 1
+                            log.error(f"bad message ({type(e).__name__}: {e}): {raw[:200]}")
             except (OSError, websockets.WebSocketException) as e:
                 last_error = type(e).__name__
                 log.warning(f"connection lost ({last_error}); retrying in {backoff}s")
