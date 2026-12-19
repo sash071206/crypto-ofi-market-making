@@ -45,6 +45,8 @@ if __name__ == "__main__":
         ax.bar(share.index.astype(int), share.values)
         ax.set_title(sym.upper())
         ax.set_xlabel("spread (ticks, 10 = 10+)")
+        ax.set_yscale("log")
+        ax.set_xticks(range(1, 11))
     axes[0].set_ylabel("% of time")
     fig.tight_layout()
     fig.savefig(FIG / "spread_histogram.png", dpi=150)
