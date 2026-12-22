@@ -1,4 +1,5 @@
 import sys
+import math
 import numpy as np
 import pandas as pd
 from load import load_day, day_bounds
@@ -12,12 +13,27 @@ MAX_UNITS = 5
 SPLIT_DATE = "2026-11-29"
 FEES_BPS = [0.0, 1.0, 7.5]
 DEEP = 1e18
+TAU_S = 10
+TUNE_DAYS = ["2026-11-26", "2026-11-27"]
+KAPPAS = [0.5, 1.0, 2.0, 4.0]
+WIDTHS = [0.0, 0.5]
 
 
-def join_best(bid_t, ask_t, pos, maxpos):
-    want_b = bid_t if pos < maxpos else None
-    want_a = ask_t if pos > -maxpos else None
+def join_best(b, a, pos, maxpos, s, ctx):
+    want_b = b if pos < maxpos else None
+    want_a = a if pos > -maxpos else None
     return want_b, want_a
+
+
+def make_as(kappa, width):
+    def strat(b, a, pos, maxpos, s, ctx):
+        st = ctx["sig"][s]
+        r = (a + b) / 2 - kappa * (pos / maxpos) * st
+        half = (a - b) / 2 + width * st
+        want_b = min(a - 1, math.floor(r - half)) if pos < maxpos else None
+        want_a = max(b + 1, math.ceil(r + half)) if pos > -maxpos else None
+        return want_b, want_a
+    return strat
 
 
 def trade_slots(sym, date, start, n):
@@ -58,12 +74,16 @@ def backtest_day(sym, date, strategy, lat):
     asz = g["ask_sz_0"].fillna(0).values.tolist()
     valid = g["valid"].values.tolist()
     midt = [(b + a) / 2 for b, a in zip(bpx, apx)]
+    m = g["mid"] / tick
+    sig = m.diff(10).rolling(3000, min_periods=300).std() * math.sqrt(TAU_S)
+    sig = sig.fillna(sig.median()).fillna(1.0).values.tolist()
+    ctx = {"sig": sig}
     first = valid.index(True)
     q = NOTIONAL / g["mid"].values[first]
     maxpos = MAX_UNITS * q
     sell_px, sell_v, buy_px, buy_v = trade_slots(sym, date, start, n)
     events = sorted(set(sell_px) | set(buy_px) | set(range(0, n, RQ)))
-    pos, cash, max_abs = 0.0, 0.0, 0.0
+    pos, cash, max_abs, inv_sum, inv_n = 0.0, 0.0, 0.0, 0.0, 0
     bid, ask = None, None
     fills = []
     for s in events:
@@ -116,13 +136,16 @@ def backtest_day(sym, date, strategy, lat):
             if not valid[s]:
                 bid, ask = None, None
                 continue
-            want_b, want_a = strategy(bpx[s], apx[s], pos, maxpos)
+            inv_sum += abs(pos)
+            inv_n += 1
+            want_b, want_a = strategy(bpx[s], apx[s], pos, maxpos, s, ctx)
             bid = place(bid, want_b, bpx[s], bsz[s], s, lat, q, 1)
             ask = place(ask, want_a, apx[s], asz[s], s, lat, q, -1)
 
     last = n - 1 - valid[::-1].index(True)
+    usd = midt[last] * tick
     pnl = (cash + pos * midt[last]) * tick
-    out = {"symbol": sym, "date": date, "fills": len(fills), "notional_usd": 0.0, "gross_pnl_usd": pnl, "end_pos_usd": pos * midt[last] * tick, "max_pos_usd": max_abs * midt[last] * tick, "edge_bps": np.nan, "markout_1s_bps": np.nan, "markout_5s_bps": np.nan}
+    out = {"symbol": sym, "date": date, "fills": len(fills), "notional_usd": 0.0, "gross_pnl_usd": pnl, "end_pos_usd": pos * usd, "max_pos_usd": max_abs * usd, "avg_abs_pos_usd": inv_sum / max(inv_n, 1) * usd, "edge_bps": np.nan, "markout_1s_bps": np.nan, "markout_5s_bps": np.nan}
     if fills:
         fs = np.array(fills, dtype=float)
         si, side, px, sz = fs[:, 0].astype(int), fs[:, 1], fs[:, 2], fs[:, 3]
@@ -134,35 +157,81 @@ def backtest_day(sym, date, strategy, lat):
     return out
 
 
-if __name__ == "__main__":
-    quick = "quick" in sys.argv
-    lat = 2 if "stress" in sys.argv else 1
-    syms = ["solusdt"] if quick else SYMBOLS
+def wavg(x, w):
+    ok = (w > 0) & x.notna()
+    return round(float(np.average(x[ok], weights=w[ok])), 3) if ok.any() else np.nan
+
+
+def summarize(df, keys):
+    rows = []
+    for k, d in df.groupby(keys):
+        k = k if isinstance(k, tuple) else (k,)
+        row = dict(zip(keys, k))
+        gross, notional = d["gross_pnl_usd"].sum(), d["notional_usd"].sum()
+        row["days"] = len(d)
+        row["fills"] = int(d["fills"].sum())
+        row["notional_usd"] = round(notional)
+        row["gross_pnl_usd"] = round(gross, 2)
+        row["pnl_bps"] = round(gross / notional * 1e4, 3) if notional > 0 else np.nan
+        for fee in FEES_BPS:
+            row[f"net_fee{fee}bps"] = round(gross - fee / 1e4 * notional, 2)
+        row["edge_bps"] = wavg(d["edge_bps"], d["fills"])
+        row["markout_1s_bps"] = wavg(d["markout_1s_bps"], d["fills"])
+        row["markout_5s_bps"] = wavg(d["markout_5s_bps"], d["fills"])
+        row["avg_abs_pos_usd"] = round(d["avg_abs_pos_usd"].mean())
+        row["max_pos_usd"] = round(d["max_pos_usd"].max())
+        sd = d["gross_pnl_usd"].std()
+        row["daily_sharpe"] = round(d["gross_pnl_usd"].mean() / sd, 2) if len(d) > 1 and sd > 0 else np.nan
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def run(syms, days_of, strat_of, lat, extra=None):
     rows = []
     for sym in syms:
-        days = [d for d in full_days(sym) if d >= SPLIT_DATE]
-        if quick:
-            days = days[:1]
-        for d in days:
-            r = backtest_day(sym, d, join_best, lat)
+        for d in days_of(sym):
+            r = backtest_day(sym, d, strat_of(sym), lat)
+            if extra:
+                r.update(extra)
             rows.append(r)
             print(sym, d, "fills", r["fills"], "gross", round(r["gross_pnl_usd"], 2), flush=True)
+    return pd.DataFrame(rows)
 
-    df = pd.DataFrame(rows)
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    name = "as" if "as" in args else "join"
+    quick = "quick" in args
+    lat = 2 if "stress" in args else 1
+    syms = ["solusdt"] if quick else SYMBOLS
+    test_days = lambda sym: [d for d in full_days(sym) if d >= SPLIT_DATE][: 1 if quick else None]
+
+    if name == "as" and "tune" in args:
+        parts = []
+        for kappa in KAPPAS:
+            for width in WIDTHS:
+                print("kappa", kappa, "width", width, flush=True)
+                parts.append(run(syms, lambda sym: TUNE_DAYS[: 1 if quick else None], lambda sym: make_as(kappa, width), lat, {"kappa": kappa, "width": width}))
+        tune = pd.concat(parts, ignore_index=True)
+        if not quick:
+            tune.to_csv("results/as_tune.csv", index=False)
+        cols = ["symbol", "kappa", "width", "fills", "gross_pnl_usd", "pnl_bps", "markout_1s_bps", "avg_abs_pos_usd"]
+        print(summarize(tune, ["symbol", "kappa", "width"])[cols].to_string(index=False))
+        sys.exit()
+
+    if name == "as":
+        tune = pd.read_csv("results/as_tune.csv")
+        best = tune.groupby(["symbol", "kappa", "width"])["gross_pnl_usd"].sum().reset_index()
+        best = best.loc[best.groupby("symbol")["gross_pnl_usd"].idxmax()].set_index("symbol")
+        print("chosen on training days:")
+        print(best.to_string())
+        strat_of = lambda sym: make_as(best.loc[sym, "kappa"], best.loc[sym, "width"])
+    else:
+        strat_of = lambda sym: join_best
+
+    df = run(syms, test_days, strat_of, lat)
+    summ = summarize(df, ["symbol"])
     if not quick:
-        df.to_csv(f"results/backtest_days_lat{lat}.csv", index=False)
-    summ = []
-    for sym, d in df.groupby("symbol"):
-        w = d["fills"]
-        row = {"symbol": sym, "days": len(d), "fills": int(w.sum()), "notional_usd": round(d["notional_usd"].sum()), "gross_pnl_usd": round(d["gross_pnl_usd"].sum(), 2)}
-        for fee in FEES_BPS:
-            row[f"net_fee{fee}bps"] = round(d["gross_pnl_usd"].sum() - fee / 1e4 * d["notional_usd"].sum(), 2)
-        row["edge_bps"] = round(np.average(d["edge_bps"], weights=w), 3)
-        row["markout_1s_bps"] = round(np.average(d["markout_1s_bps"], weights=w), 3)
-        row["markout_5s_bps"] = round(np.average(d["markout_5s_bps"], weights=w), 3)
-        row["max_pos_usd"] = round(d["max_pos_usd"].max())
-        summ.append(row)
-    summ = pd.DataFrame(summ)
-    if not quick:
-        summ.to_csv(f"results/backtest_summary_lat{lat}.csv", index=False)
+        df.to_csv(f"results/backtest_days_{name}_lat{lat}.csv", index=False)
+        summ.to_csv(f"results/backtest_summary_{name}_lat{lat}.csv", index=False)
     print(summ.to_string(index=False))
