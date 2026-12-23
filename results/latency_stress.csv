@@ -1,0 +1,10 @@
+strategy,symbol,pnl_bps_100ms,gross_usd_100ms,pnl_bps_200ms,gross_usd_200ms,change_%
+Avellaneda-Stoikov,btcusdt,-1.052,-11588,-1.096,-11884,2.6
+Avellaneda-Stoikov,dogeusdt,-2.323,-3005,-2.359,-3019,0.5
+Avellaneda-Stoikov,solusdt,-1.675,-3234,-1.73,-3311,2.4
+Signal-skewed,btcusdt,-1.068,-7339,-1.111,-7519,2.5
+Signal-skewed,dogeusdt,-2.955,-2068,-3.022,-2084,0.8
+Signal-skewed,solusdt,-1.839,-2141,-1.747,-2013,-6.0
+Join best,btcusdt,-1.379,-68647,-1.454,-70228,2.3
+Join best,dogeusdt,-2.409,-26904,-2.468,-26943,0.1
+Join best,solusdt,-1.847,-32841,-1.897,-33206,1.1
