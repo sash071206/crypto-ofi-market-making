@@ -1,0 +1,4 @@
+symbol,days,fills,notional_usd,gross_pnl_usd,pnl_bps,net_fee0.0bps,net_fee1.0bps,net_fee7.5bps,edge_bps,markout_1s_bps,markout_5s_bps,avg_abs_pos_usd,max_pos_usd,daily_sharpe
+btcusdt,10,69480,68702485,-7338.87,-1.068,-7338.87,-14209.12,-58865.74,1.659,-0.917,-1.017,936,5903,-5.28
+dogeusdt,10,7576,6996745,-2067.52,-2.955,-2067.52,-2767.2,-7315.08,2.375,-2.317,-2.44,1440,6305,-1.65
+solusdt,10,12465,11641773,-2141.29,-1.839,-2141.29,-3305.47,-10872.62,2.196,-1.756,-1.775,1378,6238,-1.92

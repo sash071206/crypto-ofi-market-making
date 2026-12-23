@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 from load import load_day, day_bounds
 from features import day_features, TICK
-from trade_flow import full_days, SYMBOLS
+from trade_flow import full_days, SYMBOLS, signed_volume
+from ofi import order_flow
 
 STEP_MS = 100
 RQ = 10
@@ -17,6 +18,9 @@ TAU_S = 10
 TUNE_DAYS = ["2026-11-26", "2026-11-27"]
 KAPPAS = [0.5, 1.0, 2.0, 4.0]
 WIDTHS = [0.0, 0.5]
+IMB_KAPPA = 0.5
+THETAS = [0.25, 0.5, 1.0, 99.0]
+PRED_H = 1.0
 
 
 def join_best(b, a, pos, maxpos, s, ctx):
@@ -34,6 +38,25 @@ def make_as(kappa, width):
         want_a = max(b + 1, math.ceil(r + half)) if pos > -maxpos else None
         return want_b, want_a
     return strat
+
+
+def make_imb(kappa, width, theta):
+    def strat(b, a, pos, maxpos, s, ctx):
+        st = ctx["sig"][s]
+        p = ctx["pred"][s]
+        pb = ctx["pred_bps"][s]
+        r = (a + b) / 2 + p - kappa * (pos / maxpos) * st
+        half = (a - b) / 2 + width * st
+        want_b = min(a - 1, math.floor(r - half)) if (pos < maxpos and pb > -theta) else None
+        want_a = max(b + 1, math.ceil(r + half)) if (pos > -maxpos and pb < theta) else None
+        return want_b, want_a
+    return strat
+
+
+def load_coefs():
+    p = pd.read_csv("results/predict.csv")
+    p = p[p["horizon_s"] == PRED_H].set_index("symbol")
+    return {sym: [p.loc[sym, c] for c in ["b_const", "b_ofi1", "b_ofi10", "b_ti1", "b_imb"]] for sym in p.index}
 
 
 def trade_slots(sym, date, start, n):
@@ -63,7 +86,21 @@ def place(order, want, best, best_sz, s, lat, q, side):
     return [want, q, ahead, s + lat]
 
 
-def backtest_day(sym, date, strategy, lat):
+def signal(sym, date, g, coef):
+    e, ok = order_flow(g)
+    dep = ((g["bid_sz_0"] + g["ask_sz_0"]) / 2).rolling(3000, min_periods=100).mean()
+    sv = pd.Series(signed_volume(sym, date)["sv"].values, index=g.index)
+    ofi1 = e.rolling(10).sum() / dep
+    ofi10 = e.rolling(100).sum() / dep
+    ti1 = sv.rolling(10).sum() / dep
+    imb = g["imb"] - 0.5
+    pred = coef[0] + coef[1] * ofi1 + coef[2] * ofi10 + coef[3] * ti1 + coef[4] * imb
+    pred = pred.fillna(0.0)
+    pred_bps = (pred * TICK[sym] / g["mid"] * 1e4).fillna(0.0)
+    return pred.values.tolist(), pred_bps.values.tolist()
+
+
+def backtest_day(sym, date, strategy, lat, coef=None):
     g = day_features(sym, date)
     tick = TICK[sym]
     start, _ = day_bounds(date)
@@ -78,6 +115,8 @@ def backtest_day(sym, date, strategy, lat):
     sig = m.diff(10).rolling(3000, min_periods=300).std() * math.sqrt(TAU_S)
     sig = sig.fillna(sig.median()).fillna(1.0).values.tolist()
     ctx = {"sig": sig}
+    if coef is not None:
+        ctx["pred"], ctx["pred_bps"] = signal(sym, date, g, coef)
     first = valid.index(True)
     q = NOTIONAL / g["mid"].values[first]
     maxpos = MAX_UNITS * q
@@ -186,11 +225,12 @@ def summarize(df, keys):
     return pd.DataFrame(rows)
 
 
-def run(syms, days_of, strat_of, lat, extra=None):
+def run(syms, days_of, strat_of, lat, extra=None, coef_of=None):
     rows = []
     for sym in syms:
         for d in days_of(sym):
-            r = backtest_day(sym, d, strat_of(sym), lat)
+            coef = coef_of(sym) if coef_of else None
+            r = backtest_day(sym, d, strat_of(sym), lat, coef)
             if extra:
                 r.update(extra)
             rows.append(r)
@@ -198,38 +238,57 @@ def run(syms, days_of, strat_of, lat, extra=None):
     return pd.DataFrame(rows)
 
 
+def pick_best(path, keys):
+    tune = pd.read_csv(path)
+    best = tune.groupby(["symbol"] + keys)["gross_pnl_usd"].sum().reset_index()
+    best = best.loc[best.groupby("symbol")["gross_pnl_usd"].idxmax()].set_index("symbol")
+    print("chosen on training days:")
+    print(best.to_string())
+    return best
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
-    name = "as" if "as" in args else "join"
+    name = "imb" if "imb" in args else ("as" if "as" in args else "join")
     quick = "quick" in args
     lat = 2 if "stress" in args else 1
     syms = ["solusdt"] if quick else SYMBOLS
     test_days = lambda sym: [d for d in full_days(sym) if d >= SPLIT_DATE][: 1 if quick else None]
+    tune_days = lambda sym: TUNE_DAYS[: 1 if quick else None]
+    coefs = load_coefs() if name == "imb" else None
+    coef_of = (lambda sym: coefs[sym]) if coefs else None
 
-    if name == "as" and "tune" in args:
+    if "tune" in args and name in ("as", "imb"):
         parts = []
-        for kappa in KAPPAS:
-            for width in WIDTHS:
-                print("kappa", kappa, "width", width, flush=True)
-                parts.append(run(syms, lambda sym: TUNE_DAYS[: 1 if quick else None], lambda sym: make_as(kappa, width), lat, {"kappa": kappa, "width": width}))
+        if name == "as":
+            grid = [{"kappa": k, "width": w} for k in KAPPAS for w in WIDTHS]
+        else:
+            grid = [{"theta": t, "width": w} for t in THETAS for w in WIDTHS]
+        for p in grid:
+            print(p, flush=True)
+            if name == "as":
+                strat = make_as(p["kappa"], p["width"])
+            else:
+                strat = make_imb(IMB_KAPPA, p["width"], p["theta"])
+            parts.append(run(syms, tune_days, lambda sym: strat, lat, p, coef_of))
         tune = pd.concat(parts, ignore_index=True)
         if not quick:
-            tune.to_csv("results/as_tune.csv", index=False)
-        cols = ["symbol", "kappa", "width", "fills", "gross_pnl_usd", "pnl_bps", "markout_1s_bps", "avg_abs_pos_usd"]
-        print(summarize(tune, ["symbol", "kappa", "width"])[cols].to_string(index=False))
+            tune.to_csv(f"results/{name}_tune.csv", index=False)
+        keys = list(grid[0].keys())
+        cols = ["symbol"] + keys + ["fills", "gross_pnl_usd", "pnl_bps", "markout_1s_bps", "avg_abs_pos_usd"]
+        print(summarize(tune, ["symbol"] + keys)[cols].to_string(index=False))
         sys.exit()
 
     if name == "as":
-        tune = pd.read_csv("results/as_tune.csv")
-        best = tune.groupby(["symbol", "kappa", "width"])["gross_pnl_usd"].sum().reset_index()
-        best = best.loc[best.groupby("symbol")["gross_pnl_usd"].idxmax()].set_index("symbol")
-        print("chosen on training days:")
-        print(best.to_string())
+        best = pick_best("results/as_tune.csv", ["kappa", "width"])
         strat_of = lambda sym: make_as(best.loc[sym, "kappa"], best.loc[sym, "width"])
+    elif name == "imb":
+        best = pick_best("results/imb_tune.csv", ["theta", "width"])
+        strat_of = lambda sym: make_imb(IMB_KAPPA, best.loc[sym, "width"], best.loc[sym, "theta"])
     else:
         strat_of = lambda sym: join_best
 
-    df = run(syms, test_days, strat_of, lat)
+    df = run(syms, test_days, strat_of, lat, None, coef_of)
     summ = summarize(df, ["symbol"])
     if not quick:
         df.to_csv(f"results/backtest_days_{name}_lat{lat}.csv", index=False)
