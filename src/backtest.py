@@ -100,7 +100,7 @@ def signal(sym, date, g, coef):
     return pred.values.tolist(), pred_bps.values.tolist()
 
 
-def backtest_day(sym, date, strategy, lat, coef=None):
+def backtest_day(sym, date, strategy, lat, coef=None, keep_fills=False):
     g = day_features(sym, date)
     tick = TICK[sym]
     start, _ = day_bounds(date)
@@ -193,6 +193,8 @@ def backtest_day(sym, date, strategy, lat, coef=None):
         out["edge_bps"] = float((side * (mid_arr[np.maximum(si - 1, 0)] - px) / px * 1e4).mean())
         out["markout_1s_bps"] = float((side * (mid_arr[np.minimum(si + 10, n - 1)] - px) / px * 1e4).mean())
         out["markout_5s_bps"] = float((side * (mid_arr[np.minimum(si + 50, n - 1)] - px) / px * 1e4).mean())
+    if keep_fills:
+        out["fills_list"] = fills
     return out
 
 
